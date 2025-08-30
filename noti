@@ -1,0 +1,271 @@
+const express = require('express');
+const line = require('@line/bot-sdk');
+const axios = require('axios');
+const cheerio = require('cheerio');
+const cron = require('node-cron');
+
+const app = express();
+
+// กำหนดค่า LINE Bot
+const config = {
+  channelAccessToken: 'V7AhpXzsapvGW49UHdDSb/tOLVezJP2YpgMr0SiYAgvKhhuzEODGctqYcyFFDTW/S4fke68vnSaULEHIZB6lOZyu03ZdesGgh1CZycEMHc2kuzDXDNk7JwvTaf35tQvESSV+Upm9PPwEgK1kjU2wxQdB04t89/1O/w1cDnyilFU=YOUR_CHANNEL_ACCESS_TOKEN',
+  channelSecret: '67fa3fc46695387d1a54fede3671dc7e',
+};
+
+const client = new line.Client(config);
+
+// URL ของเว็บไซต์ที่ต้องการดึงข้อมูล
+const WEBSITE_URL = 'https://ppxm0504-ops.github.io/Notifly/';
+
+// เก็บข้อมูลล่าสุดเพื่อเปรียบเทียบ
+let lastNotifications = [];
+
+// ฟังก์ชันดึงข้อมูลจากเว็บไซต์
+async function fetchWebsiteData() {
+  try {
+    const response = await axios.get(WEBSITE_URL);
+    const $ = cheerio.load(response.data);
+    
+    // ปรับแต่งตาม HTML structure ของเว็บไซต์
+    const notifications = [];
+    
+    // ตัวอย่างการดึงข้อมูล (ปรับแต่งตาม DOM structure จริง)
+    $('.notification-item').each((index, element) => {
+      const title = $(element).find('.title').text().trim();
+      const date = $(element).find('.date').text().trim();
+      const description = $(element).find('.description').text().trim();
+      const link = $(element).find('a').attr('href');
+      
+      if (title) {
+        notifications.push({
+          id: `${title}-${date}`,
+          title,
+          date,
+          description,
+          link: link ? (link.startsWith('http') ? link : WEBSITE_URL + link) : null
+        });
+      }
+    });
+    
+    // หากไม่พบ class เฉพาะ ให้ลองดึงข้อมูลแบบทั่วไป
+    if (notifications.length === 0) {
+      $('h1, h2, h3, h4, h5, h6').each((index, element) => {
+        const title = $(element).text().trim();
+        if (title && title.length > 10) {
+          notifications.push({
+            id: `general-${index}`,
+            title,
+            date: new Date().toISOString().split('T')[0],
+            description: $(element).next('p').text().trim() || 'ไม่มีรายละเอียด',
+            link: null
+          });
+        }
+      });
+    }
+    
+    return notifications;
+  } catch (error) {
+    console.error('Error fetching website data:', error);
+    return [];
+  }
+}
+
+// ฟังก์ชันเปรียบเทียบข้อมูลใหม่
+function findNewNotifications(currentNotifications, lastNotifications) {
+  return currentNotifications.filter(current => 
+    !lastNotifications.some(last => last.id === current.id)
+  );
+}
+
+// ฟังก์ชันส่งข้อความแจ้งเตือน
+async function sendNotification(notification, userId = null) {
+  const message = {
+    type: 'flex',
+    altText: `แจ้งเตือน: ${notification.title}`,
+    contents: {
+      type: 'bubble',
+      header: {
+        type: 'box',
+        layout: 'vertical',
+        contents: [
+          {
+            type: 'text',
+            text: '🔔 แจ้งเตือนใหม่',
+            weight: 'bold',
+            color: '#1DB446',
+            size: 'sm'
+          }
+        ],
+        backgroundColor: '#F0F8FF'
+      },
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        contents: [
+          {
+            type: 'text',
+            text: notification.title,
+            weight: 'bold',
+            size: 'lg',
+            wrap: true,
+            color: '#333333'
+          },
+          {
+            type: 'text',
+            text: notification.date,
+            size: 'sm',
+            color: '#666666',
+            margin: 'sm'
+          },
+          {
+            type: 'text',
+            text: notification.description,
+            size: 'sm',
+            wrap: true,
+            margin: 'md'
+          }
+        ]
+      },
+      footer: notification.link ? {
+        type: 'box',
+        layout: 'vertical',
+        contents: [
+          {
+            type: 'button',
+            action: {
+              type: 'uri',
+              label: 'อ่านเพิ่มเติม',
+              uri: notification.link
+            },
+            style: 'primary',
+            color: '#1DB446'
+          }
+        ]
+      } : undefined
+    }
+  };
+
+  try {
+    if (userId) {
+      // ส่งให้ user คนเดียว
+      await client.pushMessage(userId, message);
+    } else {
+      // ส่งให้ทุกคนที่เป็นเพื่อน (broadcast)
+      await client.broadcast(message);
+    }
+    console.log('Notification sent successfully');
+  } catch (error) {
+    console.error('Error sending notification:', error);
+  }
+}
+
+// ฟังก์ชันตรวจสอบข้อมูลใหม่
+async function checkForUpdates() {
+  console.log('Checking for updates...');
+  
+  const currentNotifications = await fetchWebsiteData();
+  const newNotifications = findNewNotifications(currentNotifications, lastNotifications);
+  
+  if (newNotifications.length > 0) {
+    console.log(`Found ${newNotifications.length} new notifications`);
+    
+    for (const notification of newNotifications) {
+      await sendNotification(notification);
+      // รอสักครู่ระหว่างการส่งแต่ละข้อความ
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    
+    // อัพเดทข้อมูลล่าสุด
+    lastNotifications = currentNotifications;
+  } else {
+    console.log('No new notifications found');
+  }
+}
+
+// ตั้งค่า Webhook สำหรับ LINE
+app.post('/webhook', line.middleware(config), (req, res) => {
+  Promise
+    .all(req.body.events.map(handleEvent))
+    .then((result) => res.json(result))
+    .catch((err) => {
+      console.error(err);
+      res.status(500).end();
+    });
+});
+
+// จัดการ Event จาก LINE
+async function handleEvent(event) {
+  if (event.type !== 'message' || event.message.type !== 'text') {
+    return Promise.resolve(null);
+  }
+
+  const userMessage = event.message.text.toLowerCase();
+  const userId = event.source.userId;
+
+  let replyMessage;
+
+  switch (userMessage) {
+    case 'check':
+    case 'ตรวจสอบ':
+      // ตรวจสอบข้อมูลล่าสุด
+      const currentNotifications = await fetchWebsiteData();
+      if (currentNotifications.length > 0) {
+        await sendNotification(currentNotifications[0], userId);
+        replyMessage = { type: 'text', text: 'ส่งข้อมูลล่าสุดให้แล้วค่ะ' };
+      } else {
+        replyMessage = { type: 'text', text: 'ไม่พบข้อมูลในขณะนี้' };
+      }
+      break;
+      
+    case 'help':
+    case 'ช่วยเหลือ':
+      replyMessage = {
+        type: 'text',
+        text: '🤖 คำสั่งที่ใช้ได้:\n' +
+              '• "ตรวจสอบ" หรือ "check" - ดูข้อมูลล่าสุด\n' +
+              '• "ช่วยเหลือ" หรือ "help" - แสดงคำสั่ง\n\n' +
+              '📢 ระบบจะแจ้งเตือนอัตโนมัติเมื่อมีข้อมูลใหม่ทุกวันเวลา 9:00 น.'
+      };
+      break;
+      
+    default:
+      replyMessage = {
+        type: 'text',
+        text: 'สวัสดีค่ะ! 👋\nพิมพ์ "ช่วยเหลือ" เพื่อดูคำสั่งที่ใช้ได้'
+      };
+  }
+
+  return client.replyMessage(event.replyToken, replyMessage);
+}
+
+// ตั้งเวลาตรวจสอบอัตโนมัติ (ทุกวันเวลา 9:00 น.)
+cron.schedule('0 9 * * *', () => {
+  console.log('Running scheduled notification check...');
+  checkForUpdates();
+});
+
+// ตรวจสอบทุกชั่วโมง (สำหรับทดสอบ)
+cron.schedule('0 * * * *', () => {
+  console.log('Hourly check...');
+  checkForUpdates();
+});
+
+// เริ่มต้นระบบ
+async function initialize() {
+  console.log('Initializing notification system...');
+  
+  // ดึงข้อมูลเริ่มต้น
+  lastNotifications = await fetchWebsiteData();
+  console.log(`Initial notifications loaded: ${lastNotifications.length} items`);
+  
+  // เริ่มต้น web server
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => {
+    console.log(`Server is running on port ${PORT}`);
+  });
+}
+
+// รันระบบ
+initialize().catch(console.error);
+
+module.exports = app;
